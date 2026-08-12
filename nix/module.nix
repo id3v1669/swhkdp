@@ -102,7 +102,7 @@ in {
       };
       path = [
         "/run/wrappers"
-        "/etc/profiles/per-user/${cfg.username}"
+        "/etc/profiles/per-user/%u"
         "/run/current-system/sw"
       ];
       wantedBy = ["graphical-session.target"];
