@@ -10,13 +10,13 @@ edition = "2024"
 version = "1.4.0"
 license = "BSD-2-Clause"
 authors = [
-	"id3v1669 <id3v1669@gmail.com>\n",
+	"id3v1669 <git@id3v1669.com>\n",
 ]
 
 [workspace.dependencies]
 clap = { version = "4.6.6", features = ["derive"] }
 env_logger = "0.11.11"
-log = "0.4.33"
+log = "0.4.34"
 nix = { version = "0.31", features = ["signal", "user", "fs", "ioctl"] }
 sysinfo = "0.39.6"
 

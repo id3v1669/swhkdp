@@ -2,10 +2,7 @@ use crate::config::Value;
 use clap::Parser;
 use config::Hotkey;
 use evdev::{AttributeSet, Device, EventSummary, KeyCode};
-use nix::{
-    sys::stat::{Mode, umask},
-    unistd::Uid,
-};
+use nix::unistd::Uid;
 use signal_hook::consts::signal::*;
 use signal_hook_tokio::Signals;
 #[cfg(feature = "macro")]
@@ -16,14 +13,11 @@ use std::{
     collections::HashMap,
     error::Error,
     fs,
-    fs::Permissions,
     io::prelude::*,
-    os::unix::fs::PermissionsExt,
     os::unix::io::AsRawFd,
     path::{Path, PathBuf},
-    process::{exit, id},
+    process::exit,
 };
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, UpdateKind};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::select;
@@ -45,6 +39,7 @@ const MACRO_QUEUE_CAP: usize = 256;
 
 mod config;
 mod environ;
+mod instance_lock;
 #[cfg(feature = "macro")]
 mod macro_runner;
 #[cfg(not(debug_assertions))]
@@ -148,41 +143,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let env = environ::Env::construct();
     log::debug!("Environment Aquired");
 
-    setup_swhkdp(&env.runtime_dir);
+    let _instance_lock = instance_lock::acquire().map_err(|e| {
+        log::error!("Could not start swhkdp: {e}");
+        e
+    })?;
 
     if args.watch {
-        let runtime_dir = env.runtime_dir;
-        let pidfile = runtime_dir.join("swhkdp.pid");
-        if pidfile.exists()
-            && let Ok(swhkdp_pid_str) = fs::read_to_string(&pidfile)
-        {
-            let swhkdp_pid = swhkdp_pid_str.trim();
-            if !swhkdp_pid.is_empty()
-                && let Ok(pid) = swhkdp_pid.parse::<u32>()
-            {
-                let mut sys = System::new_with_specifics(
-                    RefreshKind::nothing()
-                        .with_processes(ProcessRefreshKind::nothing().with_exe(UpdateKind::Always)),
-                );
-                sys.refresh_processes_specifics(
-                    ProcessesToUpdate::All,
-                    true,
-                    ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
-                );
-                let current_pid = id();
-                let current_exe = std::env::current_exe().unwrap();
-                for (p, process) in sys.processes() {
-                    if p.as_u32() != current_pid
-                        && p.as_u32() == pid
-                        && process.exe() == Some(&current_exe)
-                    {
-                        log::error!("Another instance of swhkdp is already running!");
-                        log::error!("pid of existing swhkdp process: {p}");
-                        exit(1);
-                    }
-                }
-            }
-        }
         return run_watch_mode(&args.devices, &args.ignore_devices).await;
     }
 
@@ -626,62 +592,6 @@ pub fn check_device_is_supported(device: &Device) -> bool {
     } else {
         log::debug!("Other: {}", device.name().unwrap_or("Unknown device name"),);
         false
-    }
-}
-
-pub fn setup_swhkdp(runtime_path: &Path) {
-    log::debug!("Setting process umask.");
-    umask(Mode::S_IWGRP | Mode::S_IWOTH);
-
-    if !runtime_path.exists() {
-        match fs::create_dir_all(runtime_path) {
-            Ok(_) => {
-                log::debug!("Created runtime directory.");
-                match fs::set_permissions(runtime_path, Permissions::from_mode(0o600)) {
-                    Ok(_) => log::debug!("Set runtime directory to readonly."),
-                    Err(e) => log::error!("Failed to set runtime directory to readonly: {e}"),
-                }
-            }
-            Err(e) => log::error!("Failed to create runtime directory: {e}"),
-        }
-    }
-
-    let pidfile = runtime_path.join("swhkdp.pid");
-    if pidfile.exists() {
-        log::debug!("Reading {} file and checking for running instances.", pidfile.display());
-        let swhkdp_pid = match fs::read_to_string(&pidfile) {
-            Ok(swhkdp_pid) => swhkdp_pid,
-            Err(e) => {
-                log::error!("Unable to read {e} to check all running instances");
-                exit(1);
-            }
-        };
-        log::debug!("Previous PID: {swhkdp_pid}");
-
-        let mut sys = System::new_with_specifics(
-            RefreshKind::nothing()
-                .with_processes(ProcessRefreshKind::nothing().with_exe(UpdateKind::Always)),
-        );
-        sys.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
-        );
-        for (pid, process) in sys.processes() {
-            if pid.to_string() == swhkdp_pid
-                && process.exe() == Some(&std::env::current_exe().unwrap())
-            {
-                log::error!("Another instance of swhkdp is already running!");
-                exit(1);
-            }
-        }
-    }
-    match fs::write(&pidfile, id().to_string()) {
-        Ok(_) => {}
-        Err(e) => {
-            log::error!("Unable to write to {}: {e}", pidfile.display());
-            exit(1);
-        }
     }
 }
 
