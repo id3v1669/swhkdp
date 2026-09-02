@@ -65,6 +65,13 @@ struct DeviceState {
     allowed_rel: u16,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RunMode {
+    Active,
+    RemapOnly,
+    Bypassed,
+}
+
 impl DeviceState {
     fn new(device: &Device) -> DeviceState {
         let allowed_rel = rel_mask::allowed_rel_axes(device.supported_relative_axes());
@@ -240,15 +247,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
         SIGSYS, SIGTERM, SIGTRAP, SIGTSTP, SIGVTALRM, SIGXCPU, SIGXFSZ,
     ])?;
 
-    let mut execution_is_paused = false;
+    let mut daemon_mode = RunMode::Active;
     let mut last_hotkey: Option<config::Hotkey> = None;
     let mut pending_release: bool = false;
     let mut active_macro: Option<MacroState> = None;
+    #[cfg(feature = "macro")]
+    let mut macro_keys_down = AttributeSet::new();
     let mut device_states = HashMap::new();
     let mut device_stream_map = StreamMap::new();
 
     for (path, mut device) in supported_devices.into_iter() {
-        let _ = device.grab();
+        if let Err(e) = device.grab() {
+            log::warn!("Could not grab device at '{}': {e}", path.display());
+        }
         let path = match path.to_str() {
             Some(p) => p,
             None => {
@@ -274,7 +285,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     tokio::spawn(ipc_sender(cmd_rx, socket_file_path));
     loop {
         select! {
-            _ = &mut hotkey_repeat_timer, if repeat_timer_active(last_hotkey.as_ref()) => {
+            _ = &mut hotkey_repeat_timer, if daemon_mode == RunMode::Active && repeat_timer_active(last_hotkey.as_ref()) => {
                 let hotkey = last_hotkey.clone().unwrap();
                 dispatch_hotkey(hotkey.clone(), &cmd_tx, &modes, &mut current_mode, default_mode, &mut uinput_device, #[cfg(feature = "macro")] &macro_emit_tx, &mut active_macro);
                 hotkey_repeat_timer.as_mut().reset(Instant::now() + Duration::from_millis(repeat_cooldown_duration));
@@ -285,26 +296,57 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 #[cfg(feature = "macro")]
                 &mut macro_emit_rx,
             ) => {
-                emit_or_warn(&mut uinput_device, &events);
+                #[cfg(not(feature = "macro"))]
+                let _ = events;
+                #[cfg(feature = "macro")]
+                if daemon_mode == RunMode::Active {
+                    track_macro_keys(&mut macro_keys_down, &events);
+                    emit_or_warn(&mut uinput_device, &events);
+                }
             }
 
             Some(signal) = signals.next() => {
                 match signal {
                     SIGUSR1 => {
-                        execution_is_paused = true;
-                        for stream in device_stream_map.values_mut() {
-                            let _ = stream.device_mut().ungrab();
+                        cancel_armed_hotkey(&mut last_hotkey, &mut pending_release);
+                        stop_active_macro(&mut active_macro);
+                        #[cfg(feature = "macro")]
+                        {
+                            discard_macro_events(&mut macro_emit_rx);
+                            release_macro_keys(&mut uinput_device, &mut macro_keys_down);
                         }
+                        if daemon_mode == RunMode::Bypassed {
+                            grab_devices(&mut device_stream_map);
+                        }
+                        daemon_mode = RunMode::RemapOnly;
+                        log::info!("Paused hotkeys and macros; remapping is still active");
                     }
 
-                    SIGUSR2 => {
-                        execution_is_paused = false;
-                        for stream in device_stream_map.values_mut() {
-                            let _ = stream.device_mut().grab();
+                    SIGUSR2 | SIGCONT => {
+                        if daemon_mode == RunMode::Bypassed {
+                            grab_devices(&mut device_stream_map);
                         }
+                        daemon_mode = RunMode::Active;
+                        log::info!("Resumed hotkeys and macros");
+                    }
+
+                    SIGTSTP => {
+                        cancel_armed_hotkey(&mut last_hotkey, &mut pending_release);
+                        stop_active_macro(&mut active_macro);
+                        #[cfg(feature = "macro")]
+                        {
+                            discard_macro_events(&mut macro_emit_rx);
+                            release_macro_keys(&mut uinput_device, &mut macro_keys_down);
+                        }
+                        release_held_device_keys(&mut uinput_device, &device_states);
+                        clear_held_device_keys(&mut device_states);
+                        ungrab_devices(&mut device_stream_map);
+                        daemon_mode = RunMode::Bypassed;
+                        log::info!("Bypassing remapping and hotkeys");
                     }
 
                     SIGHUP => {
+                        cancel_armed_hotkey(&mut last_hotkey, &mut pending_release);
                         config = load_config();
                         modes = config.modes;
                         default_mode = config.default_mode;
@@ -312,17 +354,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     }
 
                     SIGINT => {
-                        for stream in device_stream_map.values_mut() {
-                            let _ = stream.device_mut().ungrab();
-                        }
+                        ungrab_devices(&mut device_stream_map);
                         log::warn!("Received SIGINT signal, exiting...");
                         exit(1);
                     }
 
                     _ => {
-                        for stream in device_stream_map.values_mut() {
-                            let _ = stream.device_mut().ungrab();
-                        }
+                        ungrab_devices(&mut device_stream_map);
                         log::warn!("Received signal: {signal:#?}");
                         log::warn!("Exiting...");
                         exit(1);
@@ -355,15 +393,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             Ok(device) => device
                         };
                         if !to_ignore(&device) && (to_add(&device) || check_device_is_supported(&device)) {
-                            let name = device.name().unwrap_or("[unknown]");
+                            let name = device.name().unwrap_or("[unknown]").to_owned();
                             log::info!("Device '{name}' at '{node}' added.");
-                            let _ = device.grab();
+                            if daemon_mode != RunMode::Bypassed
+                                && let Err(e) = device.grab()
+                            {
+                                log::warn!("Could not grab device '{name}' at '{node}': {e}");
+                            }
                             device_states.insert(node.to_string(), DeviceState::new(&device));
                             device_stream_map.insert(node.to_string(), device.into_event_stream()?);
                         }
                     }
                     EventType::Remove => {
                         if device_stream_map.contains_key(node) {
+                            cancel_armed_hotkey(&mut last_hotkey, &mut pending_release);
                             device_states.remove(node);
                             let stream = device_stream_map.remove(node).expect("device not in stream_map");
                             let name = stream.device().name().unwrap_or("[unknown]");
@@ -377,6 +420,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
 
             Some((node, Ok(mut event))) = device_stream_map.next() => {
+                if daemon_mode == RunMode::Bypassed {
+                    continue;
+                }
                 #[cfg(feature = "macro")]
                 if let Some(ref state) = active_macro && state.handle.is_finished() {
                     active_macro = None;
@@ -443,16 +489,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             }
                         }
 
-                        if last_hotkey.is_some() && pending_release {
-                            pending_release = false;
-                            dispatch_hotkey(last_hotkey.clone().unwrap(), &cmd_tx, &modes, &mut current_mode, default_mode, &mut uinput_device, #[cfg(feature = "macro")] &macro_emit_tx, &mut active_macro);
-                            last_hotkey = None;
-                        }
+                        // Fire an on-release binding only for its main key. Releasing
+                        // one of its modifiers cancels the broken chord.
                         if config::ALLOWED_MODIFIERS.contains(&key) {
                             if let Some(hotkey) = &last_hotkey && hotkey.modifiers().contains(&key) {
-                                    let evict = hotkey.keysym();
+                                    let keysym = hotkey.keysym();
                                     last_hotkey = None;
-                                    device_state.state_keysyms.remove(evict);
+                                    pending_release = false;
+                                    device_state.state_keysyms.remove(keysym);
 
                             }
                             if device_state.state_modifiers.contains(key) {
@@ -461,8 +505,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             }
                         } else if device_state.state_keysyms.contains(key) {
                             if let Some(hotkey) = &last_hotkey && key == hotkey.keysym() {
-                                    last_hotkey = None;
-
+                                    let should_fire = pending_release;
+                                    pending_release = false;
+                                    let hotkey = last_hotkey.take();
+                                    if should_fire && let Some(hotkey) = hotkey {
+                                        dispatch_hotkey(hotkey, &cmd_tx, &modes, &mut current_mode, default_mode, &mut uinput_device, #[cfg(feature = "macro")] &macro_emit_tx, &mut active_macro);
+                                    }
                             }
                             device_state.state_keysyms.remove(key);
                         }
@@ -497,7 +545,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     emit_or_warn(&mut uinput_device, &[event]);
                 }
 
-                if execution_is_paused || !any_possible || last_hotkey.is_some() || active_macro.is_some() {
+                if daemon_mode == RunMode::RemapOnly || !any_possible || last_hotkey.is_some() || active_macro.is_some() {
                     continue;
                 }
 
@@ -568,6 +616,95 @@ fn emit_or_warn(dev: &mut evdev::uinput::VirtualDevice, events: &[evdev::InputEv
     if let Err(e) = dev.emit(events) {
         log::warn!("uinput emit failed (dropped {} event(s)): {e}", events.len());
     }
+}
+
+fn cancel_armed_hotkey(last_hotkey: &mut Option<Hotkey>, pending_release: &mut bool) {
+    *last_hotkey = None;
+    *pending_release = false;
+}
+
+#[cfg(feature = "macro")]
+fn stop_active_macro(active_macro: &mut Option<MacroState>) {
+    if let Some(state) = active_macro.take() {
+        state.stop.store(true, Ordering::Relaxed);
+        state.handle.abort();
+    }
+}
+
+#[cfg(not(feature = "macro"))]
+fn stop_active_macro(active_macro: &mut Option<MacroState>) {
+    *active_macro = None;
+}
+
+fn grab_devices(streams: &mut StreamMap<String, evdev::EventStream>) {
+    for (path, stream) in streams.iter_mut() {
+        if let Err(e) = stream.device_mut().grab() {
+            log::warn!("Could not grab input device at '{path}': {e}");
+        }
+    }
+}
+
+fn ungrab_devices(streams: &mut StreamMap<String, evdev::EventStream>) {
+    for (path, stream) in streams.iter_mut() {
+        if let Err(e) = stream.device_mut().ungrab() {
+            log::warn!("Could not ungrab input device at '{path}': {e}");
+        }
+    }
+}
+
+fn release_held_device_keys(
+    uinput: &mut evdev::uinput::VirtualDevice,
+    states: &HashMap<String, DeviceState>,
+) {
+    let releases: Vec<_> = states
+        .values()
+        .flat_map(|state| state.state_modifiers.iter().chain(state.state_keysyms.iter()))
+        .map(|key| evdev::InputEvent::new(evdev::EventType::KEY.0, key.0, 0))
+        .collect();
+    if !releases.is_empty() {
+        emit_or_warn(uinput, &releases);
+    }
+}
+
+fn clear_held_device_keys(states: &mut HashMap<String, DeviceState>) {
+    for state in states.values_mut() {
+        state.state_modifiers = AttributeSet::new();
+        state.state_modifiers_count = 0;
+        state.state_keysyms = AttributeSet::new();
+    }
+}
+
+#[cfg(feature = "macro")]
+fn track_macro_keys(keys_down: &mut AttributeSet<KeyCode>, events: &[evdev::InputEvent]) {
+    for event in events {
+        if let EventSummary::Key(_, key, value) = event.destructure() {
+            match value {
+                0 => keys_down.remove(key),
+                1 => keys_down.insert(key),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(feature = "macro")]
+fn discard_macro_events(rx: &mut tokio::sync::mpsc::Receiver<Vec<evdev::InputEvent>>) {
+    while rx.try_recv().is_ok() {}
+}
+
+#[cfg(feature = "macro")]
+fn release_macro_keys(
+    uinput: &mut evdev::uinput::VirtualDevice,
+    keys_down: &mut AttributeSet<KeyCode>,
+) {
+    let releases: Vec<_> = keys_down
+        .iter()
+        .map(|key| evdev::InputEvent::new(evdev::EventType::KEY.0, key.0, 0))
+        .collect();
+    if !releases.is_empty() {
+        emit_or_warn(uinput, &releases);
+    }
+    *keys_down = AttributeSet::new();
 }
 
 pub fn check_pkexec() {

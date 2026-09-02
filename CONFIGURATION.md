@@ -54,6 +54,14 @@ general {
 }
 ```
 
+## Runtime modes
+
+Signals switch the daemon between three runtime modes:
+
+- `SIGUSR1` pauses hotkeys and macros while keeping devices grabbed, remapped, and forwarded.
+- `SIGTSTP` fully bypasses the daemon by releasing its device grabs. Input then comes directly from the physical devices without remapping.
+- `SIGUSR2` or `SIGCONT` restores hotkeys, macros, and remapping.
+
 ### Macro configuration
 
 ```kdl
