@@ -1,17 +1,21 @@
 use clap::Parser;
 use environ::Env;
 use nix::sys::stat::{Mode, umask};
-use std::io::Read;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io::{self, Read};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{
     env,
     env::VarError,
     fs,
     fs::OpenOptions,
-    os::unix::net::UnixListener,
+    os::unix::net::{UnixListener, UnixStream},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio, exit, id},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
 };
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, UpdateKind};
@@ -137,17 +141,93 @@ fn main() -> std::io::Result<()> {
     }
 
     let listener = UnixListener::bind(sock_file_path)?;
+    let log_path: Arc<Path> = Arc::from(log_path);
     loop {
         match listener.accept() {
-            Ok((mut socket, address)) => {
-                let mut response = String::new();
-                socket.read_to_string(&mut response)?;
-                run_system_command(&response, log_path);
-                log::debug!("Socket: {socket:?} Address: {address:?} Response: {response}");
+            Ok((socket, address)) => {
+                // Keep slow clients from blocking new connections.
+                if ACTIVE_CLIENTS.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CLIENTS {
+                    ACTIVE_CLIENTS.fetch_sub(1, Ordering::AcqRel);
+                    log::warn!("Connection limit reached; refusing client {address:?}");
+                    continue;
+                }
+                let slot = ClientSlot;
+                let log_path = Arc::clone(&log_path);
+                let peer = address.clone();
+                if let Err(e) = thread::Builder::new().spawn(move || {
+                    let _slot = slot;
+                    handle_client(socket, peer, &log_path);
+                }) {
+                    log::error!("Could not start a thread for client {address:?}: {e}");
+                }
             }
             Err(e) => log::error!("accept function failed: {e:?}"),
         }
     }
+}
+
+const MAX_CONCURRENT_CLIENTS: usize = 32;
+static ACTIVE_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+const CLIENT_READ_DEADLINE: Duration = Duration::from_secs(30);
+
+struct ClientSlot;
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        ACTIVE_CLIENTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+
+fn handle_client(mut socket: UnixStream, peer: std::os::unix::net::SocketAddr, log_path: &Path) {
+    let deadline = Instant::now() + CLIENT_READ_DEADLINE;
+    let mut command_bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    loop {
+        let remaining = match deadline.checked_duration_since(Instant::now()) {
+            Some(d) if !d.is_zero() => d,
+            _ => {
+                log::warn!("Client {peer:?} took too long to send a command");
+                return;
+            }
+        };
+        if let Err(e) = socket.set_read_timeout(Some(remaining)) {
+            log::error!("Could not set a read timeout for client {peer:?}: {e}");
+            return;
+        }
+        match socket.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => command_bytes.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                log::warn!("Client {peer:?} took too long to send a command");
+                return;
+            }
+            Err(e) => {
+                log::error!("Could not read a command from client {peer:?}: {e}");
+                return;
+            }
+        }
+    }
+
+    let command = match String::from_utf8(command_bytes) {
+        Ok(command) => command,
+        Err(e) => {
+            log::warn!("Ignoring non-UTF-8 command from client {peer:?}: {e}");
+            return;
+        }
+    };
+
+    if command.trim().is_empty() {
+        log::debug!("Ignoring empty command from client {peer:?}");
+        return;
+    }
+
+    run_system_command(&command, log_path);
+    log::debug!("Received {}-byte command from client {peer:?}", command.len());
 }
 
 fn get_file_paths(env: &Env) -> (String, String) {
