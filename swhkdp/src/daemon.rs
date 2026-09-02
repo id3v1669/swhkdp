@@ -851,9 +851,18 @@ fn dispatch_hotkey(
                 let commands = command.split("&&").map(|s| s.trim()).collect::<Vec<_>>();
                 for cmd in commands {
                     let mut words = cmd.split_whitespace();
-                    match words.next().unwrap() {
+                    let Some(statement) = words.next() else {
+                        log::warn!("Ignoring empty command segment in hotkey action: {command:?}");
+                        continue;
+                    };
+                    match statement {
                         config::MODE_ENTER_STATEMENT => {
-                            let enter_mode = cmd.split(' ').nth(1).unwrap();
+                            let Some(enter_mode) = words.next() else {
+                                log::warn!(
+                                    "Ignoring @enter without a mode in hotkey action: {command:?}"
+                                );
+                                continue;
+                            };
                             if enter_mode == "default" {
                                 *current_mode = default_mode;
                                 log::info!(
