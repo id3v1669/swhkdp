@@ -44,11 +44,14 @@ pkexec swhkdp
 
 After opening `swhkdp`, you can control the program through signals or embed commands(decribed in [configuration](./CONFIGURATION.md)).
 
-Availible signals:
+Available signals:
 
-- `sudo pkill -USR1 swhkdp` — Pause key checking
-- `sudo pkill -USR2 swhkdp` — Resume key checking
-- `sudo pkill -HUP swhkdp` — Reload config file
+- `sudo pkill -USR1 swhkdp`: pause hotkeys and macros while continuing to grab, remap, and forward input
+- `sudo pkill -TSTP swhkdp`: release device grabs and pass input through without remapping
+- `sudo pkill -USR2 swhkdp` (or `-CONT`): resume hotkeys, macros, and remapping
+- `sudo pkill -HUP swhkdp`: reload the config file
+
+See [Runtime modes](./CONFIGURATION.md#runtime-modes) for details.
 
 ## Configuration
 

@@ -50,9 +50,18 @@ secondary {                                                 // alternative keyma
 general {
   default master                                            // mode that is active on start and after oneoff
   oneoff #false                                             // if true, return to default after each hotkey fires
-  swallow #false                                            // if true, matched key events are not forwarded to the virtual device
+
+  // Block all key events from reaching the virtual device. This overrides send=#true.
+  swallow #false
 }
 ```
+
+### Per-hotkey options
+
+These flags apply to individual hotkeys:
+
+- `on_release=#true`: run the command when the hotkey's main key is released instead of pressed. The default is `#false`.
+- `send=#true`: forward the matched key after running its command. Matched keys are otherwise swallowed. The global `swallow` option overrides this flag and blocks every key event.
 
 ## Runtime modes
 
