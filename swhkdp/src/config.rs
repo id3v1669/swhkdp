@@ -491,6 +491,10 @@ fn parse_mode(mode_name: &str, mode_node: &kdl::KdlNode, general: &GeneralSettin
                         continue;
                     }
                 };
+                if rfrom.code() > rto.code() {
+                    log::warn!("Ignoring reversed key range: {key_string:?}");
+                    continue;
+                }
                 for i in rfrom.code()..=rto.code() {
                     keys.push(KeyCode::new(i));
                 }
@@ -508,16 +512,21 @@ fn parse_mode(mode_name: &str, mode_node: &kdl::KdlNode, general: &GeneralSettin
                     continue;
                 }
             };
-            let pattern_from_action_orig: String =
-                re.find_iter(&action_value).map(|m| m.as_str().to_string()).collect();
-            if pattern_from_action_orig.is_empty() {
+            let mut patterns = re.find_iter(&action_value);
+            let Some(pattern_from_action_orig) = patterns.next().map(|m| m.as_str()) else {
                 log::debug!("Failed to find pattern in action: {:?}", action_value);
+                continue;
+            };
+            if patterns.next().is_some() {
+                log::warn!(
+                    "Skipping hotkey '{keycodes_raw}': multiple expansion groups are not supported: {action_value:?}"
+                );
                 continue;
             }
             let pattern_from_action_stripped =
                 &pattern_from_action_orig[1..pattern_from_action_orig.len() - 1];
             for element in pattern_from_action_stripped.split(',') {
-                commands.push(action_value.replace(&pattern_from_action_orig, element));
+                commands.push(action_value.replace(pattern_from_action_orig, element));
             }
         } else {
             match KeyCode::from_str(keys_string) {
