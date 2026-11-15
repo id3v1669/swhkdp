@@ -733,7 +733,18 @@ pub fn check_device_is_supported(device: &Device) -> bool {
 }
 
 pub fn create_default_config(config_file_path: &Path) {
-    match fs::File::create(config_file_path) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    #[cfg(not(debug_assertions))]
+    if !perms::chain_is_root_write_only(config_file_path) {
+        log::error!(
+            "Refusing to create config {}: its directory chain must be owned by root and writable only by root",
+            config_file_path.display()
+        );
+        exit(1);
+    }
+
+    match fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(config_file_path) {
         Ok(mut file) => {
             log::debug!("Created default swhkdp config at: {config_file_path:#?}");
             _ = file.write_all(b"// Default swhkdp config\nmaster {\n  // Uncomment to use:\n  // KEY_LEFTMETA+KEY_RETURN \"alacritty\"\n}\ngeneral {\n  default master\n  oneoff #false\n  swallow #false\n}\n");
