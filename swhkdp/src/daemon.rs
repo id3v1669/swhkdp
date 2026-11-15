@@ -83,6 +83,7 @@ struct DeviceState {
     state_modifiers_count: usize,
     state_keysyms: AttributeSet<KeyCode>,
     pressed_as: HashMap<KeyCode, KeyCode>,
+    forwarded: AttributeSet<KeyCode>,
     allowed_rel: u16,
 }
 
@@ -108,6 +109,7 @@ impl DeviceState {
             state_modifiers_count: 0,
             state_keysyms: AttributeSet::new(),
             pressed_as: HashMap::new(),
+            forwarded: AttributeSet::new(),
             allowed_rel,
         }
     }
@@ -307,6 +309,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 release_macro_keys(&mut uinput_device, &mut macro_keys_down);
             }
             release_held_device_keys(&mut uinput_device, &device_states);
+            for state in device_states.values_mut() {
+                state.forwarded = AttributeSet::new();
+            }
             watching = Some($trigger);
             watch_timer.as_mut().reset(Instant::now() + WATCH_TIMEOUT);
             watch_notify(&cmd_tx, "Watch mode on: press keys, Esc to leave");
@@ -643,14 +648,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     },
                 );
 
-                // Only emit event to virtual device when swallow option is off
-                if !modes[current_mode].options.swallow
-                    // Don't emit event to virtual device if it's from a valid hotkey
-                    && !event_in_hotkeys
-                    // Don't forward keys to virtual device when macro is running.
-                    // Needed because otherwise macro keys get interupted by our keys even when they are part of shortcut
-                    && active_macro.is_none()
-                {
+                // Don't forward keys to virtual device when macro is running.
+                let forward = active_macro.is_none()
+                    && match event.value() {
+                        // Only emit a press to virtual device when swallow option is off
+                        // and it's not from a valid hotkey
+                        1 => !modes[current_mode].options.swallow && !event_in_hotkeys,
+                        // Repeats and the release follow what was done with the press.
+                        _ => device_state.forwarded.contains(KeyCode::new(physical_code)),
+                    };
+                match event.value() {
+                    1 if forward => device_state.forwarded.insert(KeyCode::new(physical_code)),
+                    0 | 1 => device_state.forwarded.remove(KeyCode::new(physical_code)),
+                    _ => {}
+                }
+                if forward {
                     emit_or_warn(&mut uinput_device, &[event]);
                 }
 
@@ -659,7 +671,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     continue;
                 }
 
-                if daemon_mode == RunMode::RemapOnly || !any_possible || last_hotkey.is_some() || active_macro.is_some() {
+                if event.value() != 1 || daemon_mode == RunMode::RemapOnly || !any_possible || last_hotkey.is_some() || active_macro.is_some() {
                     continue;
                 }
 
@@ -794,6 +806,7 @@ fn clear_held_device_keys(states: &mut HashMap<String, DeviceState>) {
         state.state_modifiers_count = 0;
         state.state_keysyms = AttributeSet::new();
         state.pressed_as.clear();
+        state.forwarded = AttributeSet::new();
     }
 }
 
@@ -1092,17 +1105,23 @@ fn stop_watch_mode(
     states: &mut HashMap<String, DeviceState>,
     restore_modifiers: bool,
 ) {
-    let presses: Vec<_> = states
-        .values()
-        .flat_map(|state| state.state_modifiers.iter())
-        .filter(|_| restore_modifiers)
-        .map(|key| evdev::InputEvent::new(evdev::EventType::KEY.0, key.0, 1))
-        .collect();
+    let mut presses = Vec::new();
+    for state in states.values_mut() {
+        if restore_modifiers {
+            for key in state.state_modifiers.iter() {
+                presses.push(evdev::InputEvent::new(evdev::EventType::KEY.0, key.0, 1));
+            }
+            // The physical keys behind those modifiers get their release forwarded.
+            for (physical, key) in &state.pressed_as {
+                if state.state_modifiers.contains(*key) {
+                    state.forwarded.insert(*physical);
+                }
+            }
+        }
+        state.state_keysyms = AttributeSet::new();
+    }
     if !presses.is_empty() {
         emit_or_warn(uinput, &presses);
-    }
-    for state in states.values_mut() {
-        state.state_keysyms = AttributeSet::new();
     }
 }
 

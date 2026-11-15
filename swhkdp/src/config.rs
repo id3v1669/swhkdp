@@ -581,7 +581,17 @@ fn parse_mode(mode_name: &str, mode_node: &kdl::KdlNode, general: &GeneralSettin
         }
     }
 
-    log::debug!("before hotkeys");
+    mode.hotkeys.retain(|hotkey| {
+        let main_is_modifier = ALLOWED_MODIFIERS.contains(&hotkey.keybind.keysym);
+        if main_is_modifier {
+            log::warn!(
+                "Skipping hotkey in mode '{mode_name}': its main key {:?} is a modifier",
+                hotkey.keybind.keysym
+            );
+        }
+        !main_is_modifier
+    });
+
     for hotkey in mode.hotkeys.iter() {
         log::debug!("Hotkey: {hotkey:?}");
     }
