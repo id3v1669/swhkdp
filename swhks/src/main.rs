@@ -178,7 +178,6 @@ impl Drop for ClientSlot {
     }
 }
 
-
 fn handle_client(mut socket: UnixStream, peer: std::os::unix::net::SocketAddr, log_path: &Path) {
     let deadline = Instant::now() + CLIENT_READ_DEADLINE;
     let mut command_bytes = Vec::new();

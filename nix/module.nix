@@ -48,6 +48,7 @@ in {
       default = ''
         master {
           KEY_LEFTMETA+KEY_LEFTSHIFT+KEY_T wezterm
+          KEY_LEFTMETA+KEY_LEFTSHIFT+KEY_F12 "@watch"
         }
         general {
           oneoff #false
@@ -101,6 +102,7 @@ in {
         SendSIGKILL = "no";
       };
       path = [
+        pkgs.libnotify
         "/run/wrappers"
         "/etc/profiles/per-user/%u"
         "/run/current-system/sw"

@@ -33,6 +33,26 @@ const IPC_QUEUE_CAP: usize = 256;
 /// The fixed system config path. In release builds this is the only config
 const RELEASE_CONFIG_PATH: &str = "/etc/swhkdp/config.kdl";
 
+/// Watch mode timeout
+const WATCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Config written when no config file exists.
+const DEFAULT_CONFIG: &str = r#"// Default swhkdp config
+master {
+  // Toggle watch mode: helper to understand what keys you press.
+  // Press Esc or the hotkey again to leave. It also auto-exits after 30s.
+  KEY_LEFTMETA+KEY_LEFTSHIFT+KEY_F12 "@watch"
+
+  // Uncomment to use:
+  // KEY_LEFTMETA+KEY_RETURN "wezterm"
+}
+general {
+  default master
+  oneoff #false
+  swallow #false
+}
+"#;
+
 // TODO: #shrink2
 #[cfg(feature = "macro")]
 const MACRO_QUEUE_CAP: usize = 256;
@@ -62,6 +82,7 @@ struct DeviceState {
     state_modifiers: AttributeSet<KeyCode>,
     state_modifiers_count: usize,
     state_keysyms: AttributeSet<KeyCode>,
+    pressed_as: HashMap<KeyCode, KeyCode>,
     allowed_rel: u16,
 }
 
@@ -86,6 +107,7 @@ impl DeviceState {
             state_modifiers: AttributeSet::new(),
             state_modifiers_count: 0,
             state_keysyms: AttributeSet::new(),
+            pressed_as: HashMap::new(),
             allowed_rel,
         }
     }
@@ -104,7 +126,8 @@ struct Args {
     #[arg(short = 'C', long)]
     cooldown: Option<u64>,
 
-    /// Enable Debug Mode
+    /// Enable Debug Mode. Debug builds only
+    #[cfg(debug_assertions)]
     #[arg(short, long)]
     debug: bool,
 
@@ -116,10 +139,6 @@ struct Args {
     #[arg(short = 'I', long = "ignore-devices", num_args = 0.., value_delimiter = '|')]
     ignore_devices: Vec<String>,
 
-    /// Read and print keys
-    #[arg(short = 'w', long)]
-    watch: bool,
-
     /// Verify config
     #[arg(long = "verify-config")]
     verify_config: bool,
@@ -130,15 +149,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
     let default_cooldown: u64 = 250;
 
-    if args.debug {
-        env_logger::Builder::from_env(env_logger::Env::default().filter_or("RUST_LOG", "debug"))
-            .init();
-    } else {
-        env_logger::Builder::from_env(
-            env_logger::Env::default().filter_or("RUST_LOG", "warn,info"),
-        )
-        .init();
-    }
+    init_logger(&args);
     log::debug!("Logger initialized.");
 
     if args.verify_config {
@@ -154,10 +165,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         log::error!("Could not start swhkdp: {e}");
         e
     })?;
-
-    if args.watch {
-        return run_watch_mode(&args.devices, &args.ignore_devices).await;
-    }
 
     let config_file_path = resolve_config_path(&args);
 
@@ -251,6 +258,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut last_hotkey: Option<config::Hotkey> = None;
     let mut pending_release: bool = false;
     let mut active_macro: Option<MacroState> = None;
+    let mut watching: Option<(config::KeyBinding, usize)> = None;
     #[cfg(feature = "macro")]
     let mut macro_keys_down = AttributeSet::new();
     let mut device_states = HashMap::new();
@@ -274,6 +282,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let hotkey_repeat_timer = sleep(Duration::from_millis(0));
     tokio::pin!(hotkey_repeat_timer);
 
+    // Only polled while watch mode is on
+    let watch_timer = sleep(Duration::from_millis(0));
+    tokio::pin!(watch_timer);
+
     // macro->loop channel (loop owns the device, no lock), pressure instead of dropping.
     // never drop macro events
     #[cfg(feature = "macro")]
@@ -283,12 +295,42 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let socket_file_path = env.fetch_runtime_socket_path();
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<String>(IPC_QUEUE_CAP);
     tokio::spawn(ipc_sender(cmd_rx, socket_file_path));
+
+    // Switch watch mode on. A macro as it touches most of the loop.
+    macro_rules! start_watch_mode {
+        ($trigger:expr) => {{
+            cancel_armed_hotkey(&mut last_hotkey, &mut pending_release);
+            stop_active_macro(&mut active_macro);
+            #[cfg(feature = "macro")]
+            {
+                discard_macro_events(&mut macro_emit_rx);
+                release_macro_keys(&mut uinput_device, &mut macro_keys_down);
+            }
+            release_held_device_keys(&mut uinput_device, &device_states);
+            watching = Some($trigger);
+            watch_timer.as_mut().reset(Instant::now() + WATCH_TIMEOUT);
+            watch_notify(&cmd_tx, "Watch mode on: press keys, Esc to leave");
+            log::info!("Watch mode on");
+        }};
+    }
+
     loop {
         select! {
             _ = &mut hotkey_repeat_timer, if daemon_mode == RunMode::Active && repeat_timer_active(last_hotkey.as_ref()) => {
                 let hotkey = last_hotkey.clone().unwrap();
-                dispatch_hotkey(hotkey.clone(), &cmd_tx, &modes, &mut current_mode, default_mode, &mut uinput_device, #[cfg(feature = "macro")] &macro_emit_tx, &mut active_macro);
+                let trigger = (hotkey.keybind.clone(), current_mode);
+                let start_watch = dispatch_hotkey(hotkey.clone(), &cmd_tx, &modes, &mut current_mode, default_mode, &mut uinput_device, #[cfg(feature = "macro")] &macro_emit_tx, &mut active_macro);
                 hotkey_repeat_timer.as_mut().reset(Instant::now() + Duration::from_millis(repeat_cooldown_duration));
+                if start_watch {
+                    start_watch_mode!(trigger);
+                }
+            }
+
+            _ = &mut watch_timer, if watching.is_some() => {
+                watching = None;
+                stop_watch_mode(&mut uinput_device, &mut device_states, !modes[current_mode].options.swallow);
+                watch_notify(&cmd_tx, "Watch mode off (timed out)");
+                log::info!("Watch mode timed out");
             }
 
             //not fully in macro due to `select!` limitations
@@ -308,6 +350,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Some(signal) = signals.next() => {
                 match signal {
                     SIGUSR1 => {
+                        if watching.take().is_some() {
+                            stop_watch_mode(&mut uinput_device, &mut device_states, !modes[current_mode].options.swallow);
+                        }
                         cancel_armed_hotkey(&mut last_hotkey, &mut pending_release);
                         stop_active_macro(&mut active_macro);
                         #[cfg(feature = "macro")]
@@ -331,6 +376,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     }
 
                     SIGTSTP => {
+                        watching = None;
                         cancel_armed_hotkey(&mut last_hotkey, &mut pending_release);
                         stop_active_macro(&mut active_macro);
                         #[cfg(feature = "macro")]
@@ -351,6 +397,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         modes = config.modes;
                         default_mode = config.default_mode;
                         current_mode = config.default_mode;
+                        if watching.take().is_some() {
+                            stop_watch_mode(&mut uinput_device, &mut device_states, !modes[current_mode].options.swallow);
+                        }
                     }
 
                     SIGINT => {
@@ -429,15 +478,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 }
 
                 let device_state = &mut device_states.get_mut(&node).expect("device not in states map");
+                let physical_code = event.code();
                 let key = match event.destructure() {
-                    EventSummary::Key(_, keycode, _) => {
-                        match modes[current_mode].remaps.get(&keycode) {
-                            Some(remapped_keycode) => {
-                                event = evdev::InputEvent::new(event.event_type().0, remapped_keycode.0, event.value());
-                                *remapped_keycode
-                            },
-                            _ => keycode
+                    EventSummary::Key(_, keycode, value) => {
+                        let remap_mode = watching.as_ref().map_or(current_mode, |(_, mode)| *mode);
+                        let current = || modes[remap_mode].remaps.get(&keycode).copied().unwrap_or(keycode);
+                        let mapped = match value {
+                            1 => {
+                                let mapped = current();
+                                device_state.pressed_as.insert(keycode, mapped);
+                                mapped
+                            }
+                            0 => device_state.pressed_as.remove(&keycode).unwrap_or_else(current),
+                            _ => device_state.pressed_as.get(&keycode).copied().unwrap_or_else(current),
+                        };
+                        if mapped != keycode {
+                            event = evdev::InputEvent::new(event.event_type().0, mapped.0, value);
                         }
+                        mapped
                     },
                     EventSummary::Switch(..) => {
                         emit_or_warn(&mut uinput_switches_device, &[event]);
@@ -456,6 +514,54 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 };
                 log::debug!("Key: {key:#?}");
 
+                if let Some((trigger, _)) = watching.as_ref() {
+                    let is_modifier = config::ALLOWED_MODIFIERS.contains(&key);
+                    match event.value() {
+                        1 if is_modifier => {
+                            if !device_state.state_modifiers.contains(key) {
+                                device_state.state_modifiers.insert(key);
+                                device_state.state_modifiers_count += 1;
+                            }
+                        }
+                        1 => device_state.state_keysyms.insert(key),
+                        0 if is_modifier => {
+                            if device_state.state_modifiers.contains(key) {
+                                device_state.state_modifiers.remove(key);
+                                device_state.state_modifiers_count -= 1;
+                            }
+                        }
+                        0 => device_state.state_keysyms.remove(key),
+                        _ => {}
+                    }
+                    if event.value() != 1 {
+                        continue;
+                    }
+                    let leave = physical_code == KeyCode::KEY_ESC.code()
+                        || ((key == trigger.keysym || trigger.modifiers.contains(&key))
+                            && keybind_armed(
+                                trigger,
+                                &device_state.state_modifiers,
+                                &device_state.state_keysyms,
+                                device_state.state_modifiers_count,
+                            ));
+                    if leave {
+                        watching = None;
+                        stop_watch_mode(&mut uinput_device, &mut device_states, !modes[current_mode].options.swallow);
+                        watch_notify(&cmd_tx, "Watch mode off");
+                        log::info!("Watch mode off");
+                    } else {
+                        let physical = KeyCode::new(physical_code);
+                        match modes[current_mode].remaps.get(&physical) {
+                            Some(shown) if *shown != physical => {
+                                watch_notify(&cmd_tx, &format!("{physical:?} (remapped to {shown:?})"));
+                            }
+                            _ => watch_notify(&cmd_tx, &format!("{physical:?}")),
+                        }
+                    }
+                    continue;
+                }
+
+                let mut start_watch: Option<(config::KeyBinding, usize)> = None;
                 match event.value() {
                     // Key press
                     1 => {
@@ -509,7 +615,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                     pending_release = false;
                                     let hotkey = last_hotkey.take();
                                     if should_fire && let Some(hotkey) = hotkey {
-                                        dispatch_hotkey(hotkey, &cmd_tx, &modes, &mut current_mode, default_mode, &mut uinput_device, #[cfg(feature = "macro")] &macro_emit_tx, &mut active_macro);
+                                        let trigger = (hotkey.keybind.clone(), current_mode);
+                                        if dispatch_hotkey(hotkey, &cmd_tx, &modes, &mut current_mode, default_mode, &mut uinput_device, #[cfg(feature = "macro")] &macro_emit_tx, &mut active_macro) {
+                                            start_watch = Some(trigger);
+                                        }
                                     }
                             }
                             device_state.state_keysyms.remove(key);
@@ -545,6 +654,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     emit_or_warn(&mut uinput_device, &[event]);
                 }
 
+                if let Some(trigger) = start_watch {
+                    start_watch_mode!(trigger);
+                    continue;
+                }
+
                 if daemon_mode == RunMode::RemapOnly || !any_possible || last_hotkey.is_some() || active_macro.is_some() {
                     continue;
                 }
@@ -569,10 +683,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             pending_release = true;
                             break;
                         }
-                        dispatch_hotkey(hotkey.clone(), &cmd_tx, &modes, &mut current_mode, default_mode, &mut uinput_device, #[cfg(feature = "macro")] &macro_emit_tx, &mut active_macro);
+                        let trigger_mode = current_mode;
+                        let fired_watch = dispatch_hotkey(hotkey.clone(), &cmd_tx, &modes, &mut current_mode, default_mode, &mut uinput_device, #[cfg(feature = "macro")] &macro_emit_tx, &mut active_macro);
                         hotkey_repeat_timer.as_mut().reset(Instant::now() + Duration::from_millis(repeat_cooldown_duration));
+                        if fired_watch {
+                            start_watch = Some((hotkey.keybind.clone(), trigger_mode));
+                            break;
+                        }
                         continue;
                     }
+                }
+                if let Some(trigger) = start_watch {
+                    start_watch_mode!(trigger);
                 }
             }
         }
@@ -671,6 +793,7 @@ fn clear_held_device_keys(states: &mut HashMap<String, DeviceState>) {
         state.state_modifiers = AttributeSet::new();
         state.state_modifiers_count = 0;
         state.state_keysyms = AttributeSet::new();
+        state.pressed_as.clear();
     }
 }
 
@@ -747,7 +870,7 @@ pub fn create_default_config(config_file_path: &Path) {
     match fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(config_file_path) {
         Ok(mut file) => {
             log::debug!("Created default swhkdp config at: {config_file_path:#?}");
-            _ = file.write_all(b"// Default swhkdp config\nmaster {\n  // Uncomment to use:\n  // KEY_LEFTMETA+KEY_RETURN \"alacritty\"\n}\ngeneral {\n  default master\n  oneoff #false\n  swallow #false\n}\n");
+            _ = file.write_all(DEFAULT_CONFIG.as_bytes());
         }
         Err(err) => {
             log::error!("Error creating config file: {err}");
@@ -816,9 +939,18 @@ fn hotkey_armed(
     state_keysyms: &AttributeSet<KeyCode>,
     state_modifiers_count: usize,
 ) -> bool {
-    hotkey.keybind.modifiers.len() == state_modifiers_count
-        && state_modifiers.iter().all(|m| hotkey.keybind.modifiers.contains(&m))
-        && state_keysyms.contains(hotkey.keybind.keysym)
+    keybind_armed(&hotkey.keybind, state_modifiers, state_keysyms, state_modifiers_count)
+}
+
+fn keybind_armed(
+    keybind: &config::KeyBinding,
+    state_modifiers: &AttributeSet<KeyCode>,
+    state_keysyms: &AttributeSet<KeyCode>,
+    state_modifiers_count: usize,
+) -> bool {
+    keybind.modifiers.len() == state_modifiers_count
+        && state_modifiers.iter().all(|m| keybind.modifiers.contains(&m))
+        && state_keysyms.contains(keybind.keysym)
 }
 
 fn event_consumed(
@@ -847,7 +979,8 @@ fn dispatch_hotkey(
     uinput: &mut evdev::uinput::VirtualDevice,
     #[cfg(feature = "macro")] macro_emit_tx: &tokio::sync::mpsc::Sender<Vec<evdev::InputEvent>>,
     active_macro: &mut Option<MacroState>,
-) {
+) -> bool {
+    let mut start_watch = false;
     log::info!("Hotkey pressed: {hotkey:#?}");
     #[cfg(not(feature = "macro"))]
     let _ = (active_macro, uinput);
@@ -896,6 +1029,7 @@ fn dispatch_hotkey(
                                 }
                             }
                         }
+                        config::WATCH_STATEMENT => start_watch = true,
                         _ => commands_to_send.push_str(format!("{cmd} &&").as_str()),
                     }
                 }
@@ -950,6 +1084,47 @@ fn dispatch_hotkey(
             *active_macro = Some(MacroState { stop, handle, macro_type, trigger_keybind });
         }
     }
+    start_watch
+}
+
+fn stop_watch_mode(
+    uinput: &mut evdev::uinput::VirtualDevice,
+    states: &mut HashMap<String, DeviceState>,
+    restore_modifiers: bool,
+) {
+    let presses: Vec<_> = states
+        .values()
+        .flat_map(|state| state.state_modifiers.iter())
+        .filter(|_| restore_modifiers)
+        .map(|key| evdev::InputEvent::new(evdev::EventType::KEY.0, key.0, 1))
+        .collect();
+    if !presses.is_empty() {
+        emit_or_warn(uinput, &presses);
+    }
+    for state in states.values_mut() {
+        state.state_keysyms = AttributeSet::new();
+    }
+}
+
+fn watch_notify(cmd_tx: &tokio::sync::mpsc::Sender<String>, message: &str) {
+    // if evdev breaks the msg type, add extra checker here
+    let command = format!(
+        "notify-send -a swhkdp -t 3000 -h string:x-canonical-private-synchronous:swhkdp-watch 'swhkdp watch' '{message}'"
+    );
+    if let Err(e) = cmd_tx.try_send(command) {
+        log::warn!("Could not send watch notification to swhks: {e}");
+    }
+}
+
+#[cfg(debug_assertions)]
+fn init_logger(args: &Args) {
+    let default = if args.debug { "debug" } else { "info" };
+    env_logger::Builder::from_env(env_logger::Env::default().filter_or("RUST_LOG", default)).init();
+}
+
+#[cfg(not(debug_assertions))]
+fn init_logger(_args: &Args) {
+    env_logger::Builder::new().filter_level(log::LevelFilter::Info).init();
 }
 
 fn run_verify_mode(config_file_path: &Path) -> Result<(), Box<dyn Error>> {
@@ -977,109 +1152,6 @@ fn run_verify_mode(config_file_path: &Path) -> Result<(), Box<dyn Error>> {
             log::error!("Error: Invalid config file: {}", config_file_path.display());
             log::error!("{e}");
             exit(1);
-        }
-    }
-}
-
-async fn run_watch_mode(
-    arg_add_devices: &[String],
-    arg_ignore_devices: &[String],
-) -> Result<(), Box<dyn Error>> {
-    let to_add =
-        |dev: &Device| arg_add_devices.contains(&dev.name().unwrap_or("[unknown]").to_string());
-    let to_ignore =
-        |dev: &Device| arg_ignore_devices.contains(&dev.name().unwrap_or("[unknown]").to_string());
-
-    let supported_devices: Vec<(PathBuf, Device)> = {
-        if arg_add_devices.is_empty() {
-            evdev::enumerate()
-                .filter(|(_, dev)| !to_ignore(dev) && check_device_is_supported(dev))
-                .collect()
-        } else {
-            evdev::enumerate().filter(|(_, dev)| !to_ignore(dev) && to_add(dev)).collect()
-        }
-    };
-
-    if supported_devices.is_empty() {
-        log::error!("No valid device was detected!");
-        exit(1);
-    }
-
-    log::debug!("Watch mode: {} device(s) detected", supported_devices.len());
-
-    let mut signals = Signals::new([SIGINT, SIGTERM, SIGQUIT])?;
-
-    let mut udev =
-        AsyncMonitorSocket::new(MonitorBuilder::new()?.match_subsystem("input")?.listen()?)?;
-
-    let mut device_stream_map = StreamMap::new();
-
-    for (path, device) in supported_devices.into_iter() {
-        let path = match path.to_str() {
-            Some(p) => p,
-            None => continue,
-        };
-        device_stream_map.insert(path.to_string(), device.into_event_stream()?);
-    }
-
-    println!("Watching for key events. Press Ctrl+C to exit.");
-
-    loop {
-        select! {
-            Some(signal) = signals.next() => {
-                match signal {
-                    SIGINT | SIGTERM | SIGQUIT => {
-                        log::debug!("Watch mode: received signal {signal:#?}, exiting...");
-                        exit(0);
-                    }
-                    _ => {}
-                }
-            }
-
-            Some(Ok(event)) = udev.next() => {
-                if !event.is_initialized() {
-                    continue;
-                }
-
-                let node = match event.devnode() {
-                    None => continue,
-                    Some(node) => match node.to_str() {
-                        None => continue,
-                        Some(node) => node,
-                    },
-                };
-
-                match event.event_type() {
-                    EventType::Add => {
-                        let device = match Device::open(node) {
-                            Err(e) => {
-                                log::error!("Could not open evdev device at {node}: {e}");
-                                continue;
-                            },
-                            Ok(device) => device
-                        };
-                        if !to_ignore(&device) && (to_add(&device) || check_device_is_supported(&device)) {
-                            let name = device.name().unwrap_or("[unknown]");
-                            log::info!("Watch mode: device '{name}' at '{node}' added.");
-                            device_stream_map.insert(node.to_string(), device.into_event_stream()?);
-                        }
-                    }
-                    EventType::Remove
-                        if device_stream_map.contains_key(node) => {
-                            let stream = device_stream_map.remove(node).expect("device not in stream_map");
-                            let name = stream.device().name().unwrap_or("[unknown]");
-                            log::info!("Watch mode: device '{name}' at '{node}' removed");
-                        }
-
-                    _ => {}
-                }
-            }
-
-            Some((_node, Ok(event))) = device_stream_map.next() => {
-                if let EventSummary::Key(_, keycode, 1) = event.destructure() {
-                    println!("{:?}", keycode);
-                }
-            }
         }
     }
 }

@@ -74,7 +74,10 @@ Macros feature is still in development. If you want to test it, build project wi
 
 ### Not sure what key to use?
 
-launch swhkdp with -w or --watch. This will launch swhkdp without a config and output in cli key you are pressing.
+Use watch mode. Bind the `@watch` action to a hotkey in the config (the generated
+default config binds it to `KEY_LEFTMETA+KEY_LEFTSHIFT+KEY_F12`) and press it while
+the daemon is running. The name of every key or button you press is then shown as a
+desktop notification. See [CONFIGURATION.md](./CONFIGURATION.md#watch-mode) for details.
 
 ## Security
 

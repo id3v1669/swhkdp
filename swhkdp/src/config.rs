@@ -644,6 +644,7 @@ impl fmt::Display for Error {
 //pub const IMPORT_STATEMENT: &str = "include";
 //pub const UNBIND_STATEMENT: &str = "ignore";
 pub const MODE_ENTER_STATEMENT: &str = "@enter";
+pub const WATCH_STATEMENT: &str = "@watch";
 
 pub const ALLOWED_MODIFIERS: [KeyCode; 8] = [
     evdev::KeyCode::KEY_LEFTMETA,

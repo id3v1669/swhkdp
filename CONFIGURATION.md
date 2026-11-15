@@ -63,6 +63,28 @@ These flags apply to individual hotkeys:
 - `on_release=#true`: run the command when the hotkey's main key is released instead of pressed. The default is `#false`.
 - `send=#true`: forward the matched key after running its command. Matched keys are otherwise swallowed. The global `swallow` option overrides this flag and blocks every key event.
 
+## Watch mode
+
+Watch mode shows the name of each key you press to help create a config.
+It is toggled by a hotkey whose action is `@watch`:
+
+```kdl
+master {
+  KEY_LEFTMETA+KEY_LEFTSHIFT+KEY_F12 "@watch"
+}
+```
+
+The config generated when none exists contains this binding. 
+
+While watch mode is on:
+
+- Each pressed key is shown as a desktop notification, e.g. `KEY_A` or `BTN_SIDE`. A remapped key is shown as `KEY_CAPSLOCK (remapped to KEY_LEFTCTRL)`.
+- Key and button presses are **not** passed to applications. Mouse movement still works.
+- Press `Esc` or the `@watch` hotkey again to leave. It also switches itself off after 30 seconds.
+
+Notifications are sent by `swhks` with `notify-send`, so `swhks` must be running,
+`notify-send` must be on its `PATH`, and a notification daemon must be active.
+
 ## Runtime modes
 
 Signals switch the daemon between three runtime modes:
