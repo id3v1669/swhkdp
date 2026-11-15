@@ -101,10 +101,16 @@ fn main() -> std::io::Result<()> {
         };
         log::debug!("Previous PID: {swhks_pid}");
 
-        let mut sys = System::new_with_specifics(
+        let mut sys = match System::new_with_specifics(
             RefreshKind::nothing()
                 .with_processes(ProcessRefreshKind::nothing().with_exe(UpdateKind::Always)),
-        );
+        ) {
+            Ok(sys) => sys,
+            Err(e) => {
+                log::error!("Unable to list processes to check all running instances: {e}");
+                exit(1);
+            }
+        };
         sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
