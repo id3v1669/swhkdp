@@ -113,6 +113,10 @@ impl DeviceState {
             allowed_rel,
         }
     }
+
+    fn forwarded_keys(&self) -> impl Iterator<Item = KeyCode> + '_ {
+        self.forwarded.iter().filter_map(|physical| self.pressed_as.get(&physical).copied())
+    }
 }
 
 /// Simple Wayland Hotkey Daemon
@@ -461,7 +465,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     EventType::Remove => {
                         if device_stream_map.contains_key(node) {
                             cancel_armed_hotkey(&mut last_hotkey, &mut pending_release);
-                            device_states.remove(node);
+                            if let Some(state) = device_states.remove(node) {
+                                let held_elsewhere: AttributeSet<KeyCode> =
+                                    device_states.values().flat_map(DeviceState::forwarded_keys).collect();
+                                let releases: Vec<_> = state
+                                    .forwarded_keys()
+                                    .filter(|key| !held_elsewhere.contains(*key))
+                                    .filter(|_key| {
+                                        #[cfg(feature = "macro")]
+                                        if macro_keys_down.contains(*_key) {
+                                            return false;
+                                        }
+                                        true
+                                    })
+                                    .map(|key| evdev::InputEvent::new(evdev::EventType::KEY.0, key.0, 0))
+                                    .collect();
+                                if !releases.is_empty() {
+                                    emit_or_warn(&mut uinput_device, &releases);
+                                }
+                            }
                             let stream = device_stream_map.remove(node).expect("device not in stream_map");
                             let name = stream.device().name().unwrap_or("[unknown]");
                             log::info!("Device '{name}' at '{node}' removed");
@@ -653,7 +675,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     && match event.value() {
                         // Only emit a press to virtual device when swallow option is off
                         // and it's not from a valid hotkey
-                        1 => !modes[current_mode].options.swallow && !event_in_hotkeys,
+                        1 => {
+                            daemon_mode == RunMode::RemapOnly
+                                || (!modes[current_mode].options.swallow && !event_in_hotkeys)
+                        }
                         // Repeats and the release follow what was done with the press.
                         _ => device_state.forwarded.contains(KeyCode::new(physical_code)),
                     };
@@ -792,7 +817,7 @@ fn release_held_device_keys(
 ) {
     let releases: Vec<_> = states
         .values()
-        .flat_map(|state| state.state_modifiers.iter().chain(state.state_keysyms.iter()))
+        .flat_map(DeviceState::forwarded_keys)
         .map(|key| evdev::InputEvent::new(evdev::EventType::KEY.0, key.0, 0))
         .collect();
     if !releases.is_empty() {
