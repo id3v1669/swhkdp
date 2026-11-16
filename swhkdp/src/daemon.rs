@@ -80,7 +80,6 @@ struct MacroState;
 
 struct DeviceState {
     state_modifiers: AttributeSet<KeyCode>,
-    state_modifiers_count: usize,
     state_keysyms: AttributeSet<KeyCode>,
     pressed_as: HashMap<KeyCode, KeyCode>,
     forwarded: AttributeSet<KeyCode>,
@@ -106,7 +105,6 @@ impl DeviceState {
 
         DeviceState {
             state_modifiers: AttributeSet::new(),
-            state_modifiers_count: 0,
             state_keysyms: AttributeSet::new(),
             pressed_as: HashMap::new(),
             forwarded: AttributeSet::new(),
@@ -205,16 +203,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let to_ignore =
         |dev: &Device| arg_ignore_devices.contains(&dev.name().unwrap_or("[unknown]").to_string());
 
-    let supported_devices: Vec<(PathBuf, Device)> = {
-        if arg_add_devices.is_empty() {
-            log::debug!("Attempting to find all supported devices file descriptors.");
-            evdev::enumerate()
-                .filter(|(_, dev)| !to_ignore(dev) && check_device_is_supported(dev))
-                .collect()
-        } else {
-            evdev::enumerate().filter(|(_, dev)| !to_ignore(dev) && to_add(dev)).collect()
-        }
+    let wanted = |dev: &Device| {
+        !to_ignore(dev)
+            && if arg_add_devices.is_empty() { check_device_is_supported(dev) } else { to_add(dev) }
     };
+
+    let supported_devices: Vec<(PathBuf, Device)> =
+        evdev::enumerate().filter(|(_, dev)| wanted(dev)).collect();
 
     //printing all supported devices
     for (path, device) in supported_devices.iter() {
@@ -450,7 +445,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             },
                             Ok(device) => device
                         };
-                        if !to_ignore(&device) && (to_add(&device) || check_device_is_supported(&device)) {
+                        if wanted(&device) {
                             let name = device.name().unwrap_or("[unknown]").to_owned();
                             log::info!("Device '{name}' at '{node}' added.");
                             if daemon_mode != RunMode::Bypassed
@@ -544,32 +539,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 if let Some((trigger, _)) = watching.as_ref() {
                     let is_modifier = config::ALLOWED_MODIFIERS.contains(&key);
                     match event.value() {
-                        1 if is_modifier => {
-                            if !device_state.state_modifiers.contains(key) {
-                                device_state.state_modifiers.insert(key);
-                                device_state.state_modifiers_count += 1;
-                            }
-                        }
+                        1 if is_modifier => device_state.state_modifiers.insert(key),
                         1 => device_state.state_keysyms.insert(key),
-                        0 if is_modifier => {
-                            if device_state.state_modifiers.contains(key) {
-                                device_state.state_modifiers.remove(key);
-                                device_state.state_modifiers_count -= 1;
-                            }
-                        }
+                        0 if is_modifier => device_state.state_modifiers.remove(key),
                         0 => device_state.state_keysyms.remove(key),
                         _ => {}
                     }
                     if event.value() != 1 {
                         continue;
                     }
+                    let (held_modifiers, held_keysyms) = held_keys(&device_states);
                     let leave = physical_code == KeyCode::KEY_ESC.code()
                         || ((key == trigger.keysym || trigger.modifiers.contains(&key))
                             && keybind_armed(
                                 trigger,
-                                &device_state.state_modifiers,
-                                &device_state.state_keysyms,
-                                device_state.state_modifiers_count,
+                                &held_modifiers,
+                                &held_keysyms,
+                                held_modifiers.iter().count(),
                             ));
                     if leave {
                         watching = None;
@@ -589,6 +575,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 }
 
                 let mut start_watch: Option<(config::KeyBinding, usize)> = None;
+                let mut cancelled_keysym = None;
                 match event.value() {
                     // Key press
                     1 => {
@@ -603,7 +590,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
                         if config::ALLOWED_MODIFIERS.contains(&key) {
                             device_state.state_modifiers.insert(key);
-                            device_state.state_modifiers_count += 1;
                         } else {
                             device_state.state_keysyms.insert(key);
                         }
@@ -629,13 +615,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                     let keysym = hotkey.keysym();
                                     last_hotkey = None;
                                     pending_release = false;
-                                    device_state.state_keysyms.remove(keysym);
-
+                                    cancelled_keysym = Some(keysym);
                             }
-                            if device_state.state_modifiers.contains(key) {
-                                device_state.state_modifiers.remove(key);
-                                device_state.state_modifiers_count -= 1;
-                            }
+                            device_state.state_modifiers.remove(key);
                         } else if device_state.state_keysyms.contains(key) {
                             if let Some(hotkey) = &last_hotkey && key == hotkey.keysym() {
                                     let should_fire = pending_release;
@@ -653,19 +635,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     }
                     _ => {}
                 }
+                if let Some(keysym) = cancelled_keysym {
+                    for state in device_states.values_mut() {
+                        state.state_keysyms.remove(keysym);
+                    }
+                }
 
-                // Single pass over the mode's hotkeys, no allocation
+                let (held_modifiers, held_keysyms) = held_keys(&device_states);
+                let held_modifiers_count = held_modifiers.iter().count();
+                let device_state = device_states.get_mut(&node).expect("device not in states map");
+
                 let (event_in_hotkeys, any_possible) = modes[current_mode].hotkeys.iter().fold(
                     (false, false),
                     |(eih, ap), hotkey| {
                         (
                             eih || event_consumed(
                                 hotkey,
-                                &device_state.state_modifiers,
-                                device_state.state_modifiers_count,
+                                &held_modifiers,
+                                held_modifiers_count,
                                 event.code(),
                             ),
-                            ap || hotkey.keybind.modifiers.len() == device_state.state_modifiers_count,
+                            ap || hotkey.keybind.modifiers.len() == held_modifiers_count,
                         )
                     },
                 );
@@ -700,20 +690,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     continue;
                 }
 
-                log::debug!("state_modifiers: {:#?}", device_state.state_modifiers);
-                log::debug!("state_keysyms: {:#?}", device_state.state_keysyms);
+                log::debug!("state_modifiers: {held_modifiers:#?}");
+                log::debug!("state_keysyms: {held_keysyms:#?}");
 
                 for hotkey in modes[current_mode]
                     .hotkeys
                     .iter()
-                    .filter(|hotkey| hotkey.keybind.modifiers.len() == device_state.state_modifiers_count)
+                    .filter(|hotkey| hotkey.keybind.modifiers.len() == held_modifiers_count)
                 {
-                    if hotkey_armed(
-                        hotkey,
-                        &device_state.state_modifiers,
-                        &device_state.state_keysyms,
-                        device_state.state_modifiers_count,
-                    ) {
+                    if hotkey_armed(hotkey, &held_modifiers, &held_keysyms, held_modifiers_count) {
                         last_hotkey = Some(hotkey.clone());
                         if pending_release { break; }
                         if hotkey.is_on_release() {
@@ -825,10 +810,18 @@ fn release_held_device_keys(
     }
 }
 
+fn held_keys(
+    states: &HashMap<String, DeviceState>,
+) -> (AttributeSet<KeyCode>, AttributeSet<KeyCode>) {
+    (
+        states.values().flat_map(|state| state.state_modifiers.iter()).collect(),
+        states.values().flat_map(|state| state.state_keysyms.iter()).collect(),
+    )
+}
+
 fn clear_held_device_keys(states: &mut HashMap<String, DeviceState>) {
     for state in states.values_mut() {
         state.state_modifiers = AttributeSet::new();
-        state.state_modifiers_count = 0;
         state.state_keysyms = AttributeSet::new();
         state.pressed_as.clear();
         state.forwarded = AttributeSet::new();
