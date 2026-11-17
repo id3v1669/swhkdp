@@ -464,44 +464,37 @@ fn parse_mode(mode_name: &str, mode_node: &kdl::KdlNode, general: &GeneralSettin
         if keys_string.starts_with('<') && keys_string.ends_with('>') {
             let keys_vec_string =
                 keys_string[1..keys_string.len() - 1].split(',').collect::<Vec<_>>();
+            let mut bad_entry = None;
             for key_string in &keys_vec_string {
                 if !key_string.contains('-') {
                     match KeyCode::from_str(key_string) {
                         Ok(key) => keys.push(key),
-                        Err(_) => log::warn!("Failed to parse key: {key_string:?}"),
+                        Err(_) => {
+                            bad_entry = Some(format!("failed to parse key {key_string:?}"));
+                            break;
+                        }
                     }
                     continue;
                 }
                 let range: Vec<&str> = key_string.split('-').collect();
-                if range.len() != 2 {
-                    log::warn!("Invalid range for keys: {key_string:?}");
-                    continue;
-                }
-                let rfrom = match KeyCode::from_str(range[0]) {
-                    Ok(key) => key,
-                    Err(_) => {
-                        log::warn!("Failed to parse key: {:?}", range[0]);
-                        continue;
-                    }
-                };
-                let rto = match KeyCode::from_str(range[1]) {
-                    Ok(key) => key,
-                    Err(_) => {
-                        log::warn!("Failed to parse key: {:?}", range[1]);
-                        continue;
-                    }
+                let (Some(Ok(rfrom)), Some(Ok(rto)), 2) = (
+                    range.first().map(|key| KeyCode::from_str(key)),
+                    range.get(1).map(|key| KeyCode::from_str(key)),
+                    range.len(),
+                ) else {
+                    bad_entry = Some(format!("invalid key range {key_string:?}"));
+                    break;
                 };
                 if rfrom.code() > rto.code() {
-                    log::warn!("Ignoring reversed key range: {key_string:?}");
-                    continue;
+                    bad_entry = Some(format!("reversed key range {key_string:?}"));
+                    break;
                 }
                 for i in rfrom.code()..=rto.code() {
                     keys.push(KeyCode::new(i));
                 }
             }
-
-            if keys.is_empty() {
-                log::warn!("No valid keys parsed for multi-key binding: {keycodes_raw:?}");
+            if let Some(reason) = bad_entry {
+                log::warn!("Skipping hotkey '{keycodes_raw}': {reason}");
                 continue;
             }
             let pattern = format!(r"\{{([^{{}}]*?,){{{}}}[^{{}}]*?\}}", keys.len() - 1);
@@ -514,7 +507,11 @@ fn parse_mode(mode_name: &str, mode_node: &kdl::KdlNode, general: &GeneralSettin
             };
             let mut patterns = re.find_iter(&action_value);
             let Some(pattern_from_action_orig) = patterns.next().map(|m| m.as_str()) else {
-                log::debug!("Failed to find pattern in action: {:?}", action_value);
+                log::warn!(
+                    "Skipping hotkey '{keycodes_raw}': its {} keys need an action with one {{...}} group of {} elements: {action_value:?}",
+                    keys.len(),
+                    keys.len()
+                );
                 continue;
             };
             if patterns.next().is_some() {
@@ -528,10 +525,21 @@ fn parse_mode(mode_name: &str, mode_node: &kdl::KdlNode, general: &GeneralSettin
             for element in pattern_from_action_stripped.split(',') {
                 commands.push(action_value.replace(pattern_from_action_orig, element));
             }
+            if commands.len() != keys.len() {
+                log::warn!(
+                    "Skipping hotkey '{keycodes_raw}': {} keys but {} elements in {pattern_from_action_orig:?}",
+                    keys.len(),
+                    commands.len()
+                );
+                continue;
+            }
         } else {
             match KeyCode::from_str(keys_string) {
                 Ok(key) => keys.push(key),
-                Err(_) => log::warn!("Failed to parse key: {keys_string:?}"),
+                Err(_) => {
+                    log::warn!("Failed to parse key: {keys_string:?}");
+                    continue;
+                }
             }
             commands.push(action_value.clone());
         }
@@ -558,11 +566,8 @@ fn parse_mode(mode_name: &str, mode_node: &kdl::KdlNode, general: &GeneralSettin
             log::warn!("@macro hotkey ignored (macro feature not enabled): {keycodes_raw:?}");
             continue;
         }
-        for i in 0..keys.len() {
-            if i >= commands.len() {
-                break;
-            }
-            let action = commands[i].strip_suffix('\n').unwrap_or(&commands[i]).to_string();
+        for (key, command) in keys.iter().zip(&commands) {
+            let action = command.strip_suffix('\n').unwrap_or(command).to_string();
             if action_has_empty_segment(&action) {
                 log::warn!(
                     "Skipping hotkey '{keycodes_raw}': action has empty '&&' segment: {action:?}"
@@ -571,7 +576,7 @@ fn parse_mode(mode_name: &str, mode_node: &kdl::KdlNode, general: &GeneralSettin
             }
             mode.hotkeys.push(Hotkey {
                 keybind: KeyBinding {
-                    keysym: keys[i],
+                    keysym: *key,
                     modifiers: modifiers.clone(),
                     send,
                     on_release,
