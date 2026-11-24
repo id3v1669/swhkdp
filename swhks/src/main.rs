@@ -1,13 +1,13 @@
 use clap::Parser;
 use environ::Env;
 use nix::sys::stat::{Mode, umask};
+use nix::unistd::Uid;
 use std::io::{self, Read};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{
-    env,
-    env::VarError,
-    fs,
-    fs::OpenOptions,
+    env, fs,
+    fs::{DirBuilder, OpenOptions},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     os::unix::net::{UnixListener, UnixStream},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
@@ -26,7 +26,7 @@ mod environ;
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
 struct Args {
-    /// Set a custom log file. (Defaults to ${XDG_DATA_HOME:-$HOME/.local/share}/swhks-current_unix_time.log)
+    /// Set a custom log file. (Defaults to /tmp/swhks-<uid>/swhks-current_unix_time.log)
     #[arg(short, long, value_name = "FILE")]
     log: Option<PathBuf>,
 
@@ -49,17 +49,7 @@ fn main() -> std::io::Result<()> {
     umask(Mode::S_IWGRP | Mode::S_IWOTH);
 
     // This is used to initialize the environment variables only once
-    let environ = Env::construct().unwrap_or_else(|e| {
-        match e {
-            VarError::NotPresent => {
-                eprintln!("HOME environment variable is not set");
-            }
-            VarError::NotUnicode(_) => {
-                eprintln!("HOME environment variable contains invalid Unicode");
-            }
-        }
-        std::process::exit(1);
-    });
+    let environ = Env::construct();
 
     environ.ensure_paths_exist().unwrap_or_else(|e| {
         eprintln!("Failed to create/verify necessary directories: {e}");
@@ -68,8 +58,15 @@ fn main() -> std::io::Result<()> {
 
     let (pid_file_path, sock_file_path) = get_file_paths(&environ);
 
-    let log_file_name = if let Some(val) = args.log {
-        val
+    let log_path: Option<PathBuf> = if let Some(path) = args.log {
+        if let Some(p) = path.parent()
+            && !p.as_os_str().is_empty()
+            && !p.exists()
+            && let Err(e) = DirBuilder::new().recursive(true).mode(0o700).create(p)
+        {
+            log::error!("Failed to create log dir: {e}");
+        }
+        Some(path)
     } else {
         let time = match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(n) => n.as_secs().to_string(),
@@ -78,17 +75,18 @@ fn main() -> std::io::Result<()> {
                 exit(1);
             }
         };
-
-        format!("{}/swhks/swhks-{}.log", environ.data_home.to_string_lossy(), time).into()
+        let dir = PathBuf::from(format!("/tmp/swhks-{}", Uid::current()));
+        match prepare_log_dir(&dir) {
+            Ok(()) => Some(dir.join(format!("swhks-{time}.log"))),
+            Err(e) => {
+                log::error!(
+                    "Refusing log dir {}: {e}; command output will not be logged",
+                    dir.display()
+                );
+                None
+            }
+        }
     };
-
-    let log_path = Path::new(&log_file_name);
-    if let Some(p) = log_path.parent()
-        && !p.exists()
-        && let Err(e) = fs::create_dir_all(p)
-    {
-        log::error!("Failed to create log dir: {e}");
-    }
 
     if Path::new(&pid_file_path).exists() {
         log::debug!("Reading {pid_file_path} file and checking for running instances.");
@@ -147,7 +145,7 @@ fn main() -> std::io::Result<()> {
     }
 
     let listener = UnixListener::bind(sock_file_path)?;
-    let log_path: Arc<Path> = Arc::from(log_path);
+    let log_path: Option<Arc<Path>> = log_path.map(Arc::from);
     loop {
         match listener.accept() {
             Ok((socket, address)) => {
@@ -158,11 +156,11 @@ fn main() -> std::io::Result<()> {
                     continue;
                 }
                 let slot = ClientSlot;
-                let log_path = Arc::clone(&log_path);
+                let log_path = log_path.clone();
                 let peer = address.clone();
                 if let Err(e) = thread::Builder::new().spawn(move || {
                     let _slot = slot;
-                    handle_client(socket, peer, &log_path);
+                    handle_client(socket, peer, log_path.as_deref());
                 }) {
                     log::error!("Could not start a thread for client {address:?}: {e}");
                 }
@@ -184,7 +182,11 @@ impl Drop for ClientSlot {
     }
 }
 
-fn handle_client(mut socket: UnixStream, peer: std::os::unix::net::SocketAddr, log_path: &Path) {
+fn handle_client(
+    mut socket: UnixStream,
+    peer: std::os::unix::net::SocketAddr,
+    log_path: Option<&Path>,
+) {
     let deadline = Instant::now() + CLIENT_READ_DEADLINE;
     let mut command_bytes = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -242,22 +244,48 @@ fn get_file_paths(env: &Env) -> (String, String) {
     (pid_file_path, sock_file_path)
 }
 
-fn run_system_command(command: &str, log_path: &Path) {
-    let (stdout, stderr) = match OpenOptions::new().append(true).create(true).open(log_path) {
-        Ok(file) => match file.try_clone() {
-            Ok(clone) => (Stdio::from(file), Stdio::from(clone)),
+fn prepare_log_dir(dir: &Path) -> io::Result<()> {
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::other("not a directory"));
+    }
+    if meta.uid() != Uid::current().as_raw() {
+        return Err(io::Error::other("owned by another user"));
+    }
+    if meta.mode() & 0o777 != 0o700 {
+        return Err(io::Error::other(format!("mode is {:o}, expected 700", meta.mode() & 0o777)));
+    }
+    Ok(())
+}
+
+fn run_system_command(command: &str, log_path: Option<&Path>) {
+    let Some(log_path) = log_path else {
+        return spawn_command(command, Stdio::null(), Stdio::null());
+    };
+    let (stdout, stderr) =
+        match OpenOptions::new().append(true).create(true).mode(0o600).open(log_path) {
+            Ok(file) => match file.try_clone() {
+                Ok(clone) => (Stdio::from(file), Stdio::from(clone)),
+                Err(e) => {
+                    _ = Command::new("notify-send").arg(format!("ERROR {e}")).spawn();
+
+                    (Stdio::null(), Stdio::null())
+                }
+            },
             Err(e) => {
                 _ = Command::new("notify-send").arg(format!("ERROR {e}")).spawn();
 
                 (Stdio::null(), Stdio::null())
             }
-        },
-        Err(e) => {
-            _ = Command::new("notify-send").arg(format!("ERROR {e}")).spawn();
+        };
+    spawn_command(command, stdout, stderr);
+}
 
-            (Stdio::null(), Stdio::null())
-        }
-    };
+fn spawn_command(command: &str, stdout: Stdio, stderr: Stdio) {
     match Command::new("sh")
         .arg("-c")
         .arg(command)

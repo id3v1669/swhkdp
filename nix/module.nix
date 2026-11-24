@@ -115,6 +115,7 @@ in {
       extraConfig = ''
         polkit.addRule(function(action, subject) {
             if (action.id == "com.github.swhkdp.pkexec" &&
+                subject.local &&
                 subject.active &&
                 subject.user == "${cfg.username}") {
                     return polkit.Result.YES;
