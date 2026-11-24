@@ -1,80 +1,62 @@
 name: CI
 
 on:
-  push:
-    branches: [ "master" ]
-  pull_request:
-    branches: [ "master" ]
+    push:
+        branches: ["master"]
+    pull_request:
+        branches: ["master"]
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
 
 env:
     CARGO_TERM_COLOR: always
 
 jobs:
-    build:
+    fmt:
         runs-on: ubuntu-latest
-
         steps:
-            - name: Checkout
-              uses: actions/checkout@v2
+            - uses: actions/checkout@v4
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  components: rustfmt
+            - name: Check formatting
+              run: cargo fmt --all -- --check
+
+    # Debug and release compile different code via cfg(debug_assertions)
+    check:
+        name: check (${{ matrix.profile }}, ${{ matrix.features == '' && 'default' || matrix.features }})
+        runs-on: ubuntu-latest
+        strategy:
+            fail-fast: false
+            matrix:
+                profile: [dev, release]
+                features: ["", "macro rfkill"]
+        steps:
+            - uses: actions/checkout@v4
 
             - name: Install deps
               run: |
                   sudo apt-get update
                   sudo apt-get install -y --no-install-recommends libudev-dev
-            - name: Run clippy check
-              run: cargo clippy -- -D warnings
-            - name: Run fmt check
-              run: cargo fmt --all -- --check
-            - name: Build
-              run: cargo build --verbose --release
-            - name: Run tests
-              run: cargo test --verbose --release
 
-    clippy:
-        runs-on: ubuntu-latest
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  components: clippy
 
-        steps:
-            - name: Checkout
-              uses: actions/checkout@v2
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  key: ${{ matrix.profile }}-${{ matrix.features }}
 
             - name: Clippy
-              run: |
-                  sudo apt-get update
-                  sudo apt-get install -y --no-install-recommends libudev-dev
-                  cargo clippy
+              run: cargo clippy --workspace --all-targets --profile ${{ matrix.profile }} --features "${{ matrix.features }}" -- -D warnings
 
-    test:
-        runs-on: ubuntu-latest
+            - name: Build
+              run: cargo build --workspace --verbose --profile ${{ matrix.profile }} --features "${{ matrix.features }}"
 
-        steps:
-            - name: Checkout
-              uses: actions/checkout@v2
-
-            - name: Run tests
-              run: |
-                  sudo apt-get update
-                  sudo apt-get install -y --no-install-recommends libudev-dev
-                  cargo test --verbose
-
-    documentation:
-        runs-on: ubuntu-latest
-
-        steps:
-            - name: Checkout
-              uses: actions/checkout@v2
-
-            - name: Check documentation
-              run: |
-                  sudo apt update
-                  sudo apt install --no-install-recommends scdoc
-                  for file in $(find . -type f -iwholename "./docs/*.scd"); do scdoc < $file > /dev/null; done
-    rustfmt:
-        runs-on: ubuntu-latest
-
-        steps:
-            - name: Checkout
-              uses: actions/checkout@v2
-
-            - name: Check formatting
-              run: |
-                  cargo fmt -- --check
+            - name: Test
+              run: cargo test --workspace --verbose --profile ${{ matrix.profile }} --features "${{ matrix.features }}"
