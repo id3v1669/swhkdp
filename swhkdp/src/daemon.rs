@@ -177,21 +177,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
         if !config_file_path.exists() {
             log::warn!("No config found at path: {config_file_path:#?}");
-            create_default_config(&config_file_path);
-        }
-
-        let content = read_config_content(&config_file_path);
-
-        match config::load_from_str(&content) {
-            Err(e) => {
-                log::error!("Config Error: {e}");
-                exit(1)
+            if !create_default_config(&config_file_path) {
+                log::warn!(
+                    "Could not create {config_file_path:#?}; using the built-in default config. Create the file to customise hotkeys."
+                );
+                return config::load_from_str(DEFAULT_CONFIG)
+                    .inspect_err(|e| log::error!("Built-in default config error: {e}"))
+                    .ok();
             }
-            Ok(out) => out,
         }
+
+        let content = read_config_content(&config_file_path)?;
+
+        config::load_from_str(&content).inspect_err(|e| log::error!("Config Error: {e}")).ok()
     };
 
-    let mut config = load_config();
+    let config = load_config().unwrap_or_else(|| exit(1));
     let mut modes = config.modes;
     let mut current_mode: usize = config.default_mode;
     let mut default_mode: usize = config.default_mode;
@@ -208,6 +209,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             && if arg_add_devices.is_empty() { check_device_is_supported(dev) } else { to_add(dev) }
     };
 
+    let mut udev =
+        AsyncMonitorSocket::new(MonitorBuilder::new()?.match_subsystem("input")?.listen()?)?;
+
     let supported_devices: Vec<(PathBuf, Device)> =
         evdev::enumerate().filter(|(_, dev)| wanted(dev)).collect();
 
@@ -218,8 +222,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     if supported_devices.is_empty() {
-        log::error!("No valid device was detected!");
-        exit(1);
+        log::warn!("No supported device detected yet. Waiting for one to be connected");
     }
 
     log::debug!("Supported device(s) detected: {}", supported_devices.len());
@@ -244,9 +247,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
             exit(1);
         }
     };
-
-    let mut udev =
-        AsyncMonitorSocket::new(MonitorBuilder::new()?.match_subsystem("input")?.listen()?)?;
 
     let repeat_cooldown_duration: u64 = args.cooldown.unwrap_or(default_cooldown);
 
@@ -275,8 +275,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 continue;
             }
         };
-        device_states.insert(path.to_string(), DeviceState::new(&device));
-        device_stream_map.insert(path.to_string(), device.into_event_stream()?);
+        let state = DeviceState::new(&device);
+        match device.into_event_stream() {
+            Ok(stream) => {
+                device_states.insert(path.to_string(), state);
+                device_stream_map.insert(path.to_string(), stream);
+            }
+            Err(e) => log::warn!("Could not listen to device at '{path}', skipping: {e}"),
+        }
     }
 
     // The initial sleep duration is never read because last_hotkey is initialized to None
@@ -396,14 +402,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     }
 
                     SIGHUP => {
+                        let Some(config) = load_config() else {
+                            log::warn!("Config reload failed; keeping the current config");
+                            continue;
+                        };
                         cancel_armed_hotkey(&mut last_hotkey, &mut pending_release);
-                        config = load_config();
                         modes = config.modes;
                         default_mode = config.default_mode;
                         current_mode = config.default_mode;
                         if watching.take().is_some() {
                             stop_watch_mode(&mut uinput_device, &mut device_states, !modes[current_mode].options.swallow);
                         }
+                        log::info!("Config reloaded");
                     }
 
                     SIGINT => {
@@ -438,6 +448,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
                 match event.event_type() {
                     EventType::Add => {
+                        if device_stream_map.contains_key(node) {
+                            continue;
+                        }
                         let mut device = match Device::open(node) {
                             Err(e) => {
                                 log::error!("Could not open evdev device at {node}: {e}");
@@ -453,8 +466,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             {
                                 log::warn!("Could not grab device '{name}' at '{node}': {e}");
                             }
-                            device_states.insert(node.to_string(), DeviceState::new(&device));
-                            device_stream_map.insert(node.to_string(), device.into_event_stream()?);
+                            let state = DeviceState::new(&device);
+                            match device.into_event_stream() {
+                                Ok(stream) => {
+                                    device_states.insert(node.to_string(), state);
+                                    device_stream_map.insert(node.to_string(), stream);
+                                }
+                                Err(e) => log::warn!("Could not listen to device '{name}' at '{node}', skipping: {e}"),
+                            }
                         }
                     }
                     EventType::Remove => {
@@ -886,7 +905,7 @@ pub fn check_device_is_supported(device: &Device) -> bool {
     }
 }
 
-pub fn create_default_config(config_file_path: &Path) {
+pub fn create_default_config(config_file_path: &Path) -> bool {
     use std::os::unix::fs::OpenOptionsExt;
 
     #[cfg(not(debug_assertions))]
@@ -895,19 +914,32 @@ pub fn create_default_config(config_file_path: &Path) {
             "Refusing to create config {}: its directory chain must be owned by root and writable only by root",
             config_file_path.display()
         );
-        exit(1);
+        return false;
     }
 
-    match fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(config_file_path) {
-        Ok(mut file) => {
-            log::debug!("Created default swhkdp config at: {config_file_path:#?}");
-            _ = file.write_all(DEFAULT_CONFIG.as_bytes());
-        }
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(config_file_path)
+    {
+        Ok(file) => file,
         Err(err) => {
             log::error!("Error creating config file: {err}");
-            exit(1);
+            return false;
         }
     };
+    if let Err(err) = file.write_all(DEFAULT_CONFIG.as_bytes()) {
+        log::error!("Error writing default config to {}: {err}", config_file_path.display());
+        // create_new guarantees this attempt made the file, so a partial one is ours to remove
+        drop(file);
+        if let Err(err) = fs::remove_file(config_file_path) {
+            log::error!("Could not remove partial config {}: {err}", config_file_path.display());
+        }
+        return false;
+    }
+    log::debug!("Created default swhkdp config at: {config_file_path:#?}");
+    true
 }
 
 fn resolve_config_path(args: &Args) -> PathBuf {
@@ -920,21 +952,21 @@ fn resolve_config_path(args: &Args) -> PathBuf {
     PathBuf::from(RELEASE_CONFIG_PATH)
 }
 
-fn read_config_content(config_file_path: &Path) -> String {
+fn read_config_content(config_file_path: &Path) -> Option<String> {
     #[cfg(not(debug_assertions))]
     if !perms::chain_is_root_write_only(config_file_path) {
         log::error!(
             "Refusing config {}: its directory chain must be owned by root and writable only by root",
             config_file_path.display()
         );
-        exit(1);
+        return None;
     }
 
     let mut file = match fs::File::open(config_file_path) {
         Ok(file) => file,
         Err(e) => {
             log::error!("Failed to open config {}: {e}", config_file_path.display());
-            exit(1);
+            return None;
         }
     };
 
@@ -944,7 +976,7 @@ fn read_config_content(config_file_path: &Path) -> String {
             Ok(st) => st,
             Err(e) => {
                 log::error!("Failed to stat config {}: {e}", config_file_path.display());
-                exit(1);
+                return None;
             }
         };
         if !perms::root_write_only(st.st_uid, st.st_mode as u32) {
@@ -952,16 +984,16 @@ fn read_config_content(config_file_path: &Path) -> String {
                 "Refusing config {}: must be owned by root and writable only by root",
                 config_file_path.display()
             );
-            exit(1);
+            return None;
         }
     }
 
     let mut content = String::new();
     if let Err(e) = file.read_to_string(&mut content) {
         log::error!("Failed to read config {}: {e}", config_file_path.display());
-        exit(1);
+        return None;
     }
-    content
+    Some(content)
 }
 
 fn hotkey_armed(
