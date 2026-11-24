@@ -126,8 +126,8 @@ struct Args {
     #[arg(short = 'c', long, value_name = "FILE")]
     config: Option<PathBuf>,
 
-    /// Set a custom repeat cooldown duration. Default is 250ms.
-    #[arg(short = 'C', long)]
+    /// Set a custom repeat cooldown duration in ms (minimum 1). Default is 250ms.
+    #[arg(short = 'C', long, value_parser = clap::value_parser!(u64).range(1..))]
     cooldown: Option<u64>,
 
     /// Enable Debug Mode. Debug builds only
@@ -304,6 +304,36 @@ async fn main() -> Result<(), Box<dyn Error>> {
     tokio::spawn(ipc_sender(cmd_rx, socket_file_path));
 
     // Switch watch mode on. A macro as it touches most of the loop.
+    // Drop a device and release any keys it was holding on the virtual output.
+    macro_rules! remove_device {
+        ($node:expr) => {{
+            let node: &str = $node;
+            cancel_armed_hotkey(&mut last_hotkey, &mut pending_release);
+            if let Some(state) = device_states.remove(node) {
+                let held_elsewhere: AttributeSet<KeyCode> =
+                    device_states.values().flat_map(DeviceState::forwarded_keys).collect();
+                let releases: Vec<_> = state
+                    .forwarded_keys()
+                    .filter(|key| !held_elsewhere.contains(*key))
+                    .filter(|_key| {
+                        #[cfg(feature = "macro")]
+                        if macro_keys_down.contains(*_key) {
+                            return false;
+                        }
+                        true
+                    })
+                    .map(|key| evdev::InputEvent::new(evdev::EventType::KEY.0, key.0, 0))
+                    .collect();
+                if !releases.is_empty() {
+                    emit_or_warn(&mut uinput_device, &releases);
+                }
+            }
+            let stream = device_stream_map.remove(node).expect("device not in stream_map");
+            let name = stream.device().name().unwrap_or("[unknown]");
+            log::info!("Device '{name}' at '{node}' removed");
+        }};
+    }
+
     macro_rules! start_watch_mode {
         ($trigger:expr) => {{
             cancel_armed_hotkey(&mut last_hotkey, &mut pending_release);
@@ -478,29 +508,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     }
                     EventType::Remove => {
                         if device_stream_map.contains_key(node) {
-                            cancel_armed_hotkey(&mut last_hotkey, &mut pending_release);
-                            if let Some(state) = device_states.remove(node) {
-                                let held_elsewhere: AttributeSet<KeyCode> =
-                                    device_states.values().flat_map(DeviceState::forwarded_keys).collect();
-                                let releases: Vec<_> = state
-                                    .forwarded_keys()
-                                    .filter(|key| !held_elsewhere.contains(*key))
-                                    .filter(|_key| {
-                                        #[cfg(feature = "macro")]
-                                        if macro_keys_down.contains(*_key) {
-                                            return false;
-                                        }
-                                        true
-                                    })
-                                    .map(|key| evdev::InputEvent::new(evdev::EventType::KEY.0, key.0, 0))
-                                    .collect();
-                                if !releases.is_empty() {
-                                    emit_or_warn(&mut uinput_device, &releases);
-                                }
-                            }
-                            let stream = device_stream_map.remove(node).expect("device not in stream_map");
-                            let name = stream.device().name().unwrap_or("[unknown]");
-                            log::info!("Device '{name}' at '{node}' removed");
+                            remove_device!(node);
                         }
                     }
                     _ => {
@@ -509,7 +517,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
 
-            Some((node, Ok(mut event))) = device_stream_map.next() => {
+            Some((node, event)) = device_stream_map.next() => {
+                let mut event = match event {
+                    Ok(event) => event,
+                    Err(e) => {
+                        log::warn!("Read error on device at '{node}', dropping it: {e}");
+                        remove_device!(&node);
+                        continue;
+                    }
+                };
                 if daemon_mode == RunMode::Bypassed {
                     continue;
                 }
@@ -1044,7 +1060,7 @@ fn dispatch_hotkey(
     active_macro: &mut Option<MacroState>,
 ) -> bool {
     let mut start_watch = false;
-    log::info!("Hotkey pressed: {hotkey:#?}");
+    log::debug!("Hotkey pressed: {hotkey:#?}");
     #[cfg(not(feature = "macro"))]
     let _ = (active_macro, uinput);
     if modes[*current_mode].options.oneoff {
@@ -1193,7 +1209,10 @@ fn init_logger(args: &Args) {
 
 #[cfg(not(debug_assertions))]
 fn init_logger(_args: &Args) {
-    env_logger::Builder::new().filter_level(log::LevelFilter::Info).init();
+    env_logger::Builder::new()
+        .filter_level(log::LevelFilter::Off)
+        .filter_module(env!("CARGO_CRATE_NAME"), log::LevelFilter::Info)
+        .init();
 }
 
 fn run_verify_mode(config_file_path: &Path) -> Result<(), Box<dyn Error>> {
